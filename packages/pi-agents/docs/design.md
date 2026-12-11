@@ -62,6 +62,12 @@ An agent is a named conversation, not a single job. Keeping the conversation
 after it answers lets users follow up without reconstructing its context.
 Jobs must be self-contained: agents don't see the parent's conversation.
 
+Profiles can travel with the Pi packages that supply their skills and
+extensions. Package profiles are lower priority than profiles defined
+directly by the user or project, so installing a package cannot replace a
+local choice. Project packages contribute profiles only after project trust,
+as they do for other resources.
+
 A group composes agents without changing them. Dependency edges carry final
 messages, and the group's end nodes provide its result. Agents outlive their
 groups and can continue working independently.
@@ -73,14 +79,20 @@ See the [usage glossary](./usage.md#glossary) for user-facing terms and
 
 Agents run outside Pi's extension runner, so Pi's provider events don't
 reach them. [Agent hooks](./hooks.md) let extensions capture settings, hold
-model calls, and transform requests without making those extensions runtime
-dependencies.
+model calls, transform requests, and observe responses and tool calls
+without making those extensions runtime dependencies.
 
 Creation captures a snapshot rather than a live link to the parent. This
 keeps an agent's settings consistent across retries and recovery; changing
 the parent affects future agents only. Agents that agents spawn inherit
-their spawner's snapshot. Request transformations use the actual dispatched
-model, so a child's provider needn't match the parent's.
+their spawner's snapshot, which each extension may replace for its own
+namespace. Request transformations use the actual dispatched model, so a
+child's provider needn't match the parent's.
+
+Observers are best-effort callbacks on pi-durable's request and tool-task
+boundaries rather than a mirror of Pi's events, and they report failures
+instead of failing agents or blocking cancellation: tracing an agent must
+never change what it does.
 
 The core stores opaque, namespaced state and awaits callbacks. Decisions
 about budgets, pricing, or approvals stay with the extension that owns
@@ -196,6 +208,40 @@ Pi's session and agent storage are separate, so result delivery is
 This does not guarantee exactly-once tool effects. See
 [durability](./architecture.md#durability) for recovery behavior.
 
+## Usage
+
+What agents spend belongs to the session that started them, so Pi's
+totals count it like the session's own spend: by model, which keeps Pi's
+breakdown by model true. Only committed usage counts. A streaming answer's
+usage can still change or vanish with an interrupt or a crash, while
+committed usage only grows, so recording its growth never has to take
+anything back.
+
+Usage, unlike results, reaches Pi's session **exactly once**, although no
+commit covers both stores either. Each usage entry names its agent, so
+the session's entries alone say how much of each agent's usage the session
+holds, on any branch. After a restart or a crash, the session records what
+it lacks: an entry exists or it doesn't, and no second record, which a
+crash could separate from it, says what was recorded. Identities include
+the agent's creation time, as delivery identities do, because a forked
+session copies its entries while its agents start over in a new store.
+Recording growth rather than single answers needs no identity per answer,
+and catching up after Pi was closed takes one entry per agent and model.
+
+The session records committed usage once more as it closes, since a
+single-shot run or a session nobody resumes has no later chance. Only
+reading usage happens then, so closing does no other work, and agents
+still opening are left alone, as waiting for them would resume their work
+on the way out. What agents commit after it, while their storage closes,
+waits for the session's next start.
+
+Agent storage keeps the usage that tools return with their results, such
+as that of scripts' model calls, by tool, without the model. Pi counts
+such usage when its own tools report it, but an extension can record usage
+in Pi's session only under a provider and a model, and attributing it to
+another model would misstate that model's spend. So Pi's totals leave it
+out; the panel still counts it.
+
 ## Working-agent cap
 
 The optional cap limits active agents rather than individual requests.
@@ -226,20 +272,30 @@ these tools, or a way to call the user's session's tools from outside its
 turns, agents use those instead.
 
 Each namespace of tools, such as an MCP server, is a group of its own, as
-in Pi: scripts see it listed with its description, and
-`describeNamespace()` returns its instructions. Configured MCP namespaces
+in Pi: scripts see it listed with its description, `api()` returns its tools
+and short instructions, and `describeNamespace()` returns its full
+instructions. Configured MCP namespaces
 are declared right away while their servers connect in the background, so
 agents see them on their first turn without stalling startup on slow or
 unreachable servers. Only calls that actually reach a connecting server wait for it, as in Pi
-(and recovery waits only for servers needed by unfinished tool calls, or up
-to the startup budget for pending servers when a `codemode` call was
-interrupted before saving its initial tool catalog), while servers with
-`direct` tools are waited for once before agents start work. Namespaces
+(discovery calls such as `api()` wait for all connecting servers, and
+recovery waits for servers needed by unfinished tool calls — or up to the
+startup budget for pending servers when a `codemode` call was interrupted
+before saving its initial tool catalog or invokes a live discovery global),
+while servers with `direct` tools are waited for once before agents start
+work. Namespaces
 that appear or disappear later still update every agent's selection.
 
 The twin is separate from the user's session: it connects to the servers
 again and never shares the user's conversation, UI, or session-only
-changes. Every agent gets all of its own tools: choosing among them would be
+changes. The one exception is usage its extensions record in its session
+with `pi.appendUsage()`, such as that of a model a tool calls: the user
+paid for it, and the twin's session keeps nothing, so it reaches the
+user's session as the extension records it, as if the extension ran
+there. Usage a tool returns with its result belongs to the call, like that
+of any tool: it counts toward the calling agent's usage.
+
+Every agent gets all of its own tools: choosing among them would be
 policy, and an allowlist that named them would break as servers connect and
 change. A shared extension tool that overrides a built-in name (such as a
 custom `read` or `grep`) still follows that built-in's allowlist slot, so
@@ -321,3 +377,5 @@ contexts as markers, like Pi's own transcript.
   reuse a group created before a crash.
 - Forking agents, a daemon or CLI, agents shared across sessions, and model
   changes for running agents.
+- Counting the usage that tools return in Pi's totals, which needs agent
+  storage to keep the model each call requested.

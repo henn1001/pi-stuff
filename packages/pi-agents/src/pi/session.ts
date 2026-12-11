@@ -25,12 +25,14 @@ import {
   type ExtensionContext,
   getAgentDir,
   SettingsManager,
+  type UsageRecord,
 } from "@earendil-works/pi-coding-agent";
 import { createAgentExtensions } from "../agents/extensions.js";
 import type { HarnessReport } from "../agents/failures.js";
 import type { Parent } from "../agents/parent.js";
 import { AgentService } from "../agents/service.js";
-import { AgentError } from "../agents/types.js";
+import { AgentError, type AgentModelUsage } from "../agents/types.js";
+import { PackageCatalog } from "../catalog/profiles.js";
 import { SkillCatalog } from "../catalog/skills.js";
 import type { AgentHooks } from "../hooks.js";
 import { type AgentHarness, openAgentHarness } from "../host/harness.js";
@@ -38,7 +40,11 @@ import {
   createHarnessSettings,
   harnessIdentity,
 } from "../host/harness-setup.js";
-import { beforeRequestHooks } from "../host/hooks.js";
+import {
+  beforeRequestHooks,
+  inheritAgentState,
+  toolHooks,
+} from "../host/hooks.js";
 import { acquireLock, type StorageLock } from "../host/lock.js";
 import { resolveModels } from "../host/models.js";
 import { pruneSessions, readRetention } from "../host/retention.js";
@@ -62,6 +68,9 @@ const REOPEN_INTERVAL_MS = 60_000;
 
 export interface SessionHostOptions {
   events?: Pick<ExtensionAPI["events"], "emit">;
+  /** Records usage in Pi's session, such as what the tool twin's
+   * extensions record. */
+  appendUsage?: (record: UsageRecord) => void;
   /** Tests only: open the storage of a directory, or memory without one. */
   openStorage?: (directory: string | undefined) => Promise<Storage>;
 }
@@ -79,6 +88,7 @@ export class SessionHost {
   private harness: AgentHarness | undefined;
   private opening: Promise<AgentService> | undefined;
   private lock: StorageLock | undefined;
+  private lifecycle: AbortController | undefined;
   private sessionId: string | undefined;
   private ctx: ExtensionContext | undefined;
   private unsubscribe: (() => void) | undefined;
@@ -88,6 +98,11 @@ export class SessionHost {
   private pruned = false;
   /** Whether the open storage persists, so a failure can reopen it. */
   private persistent = false;
+  /** Whether forwarded twin usage may still append to Pi's session. */
+  private acceptUsage = true;
+  /** Hold twin usage while a same-file session switch is in flight. */
+  private usageHeld = false;
+  private readonly heldUsage: UsageRecord[] = [];
   /** Bumped by session start and shutdown, which end recoveries. */
   private epoch = 0;
   /** Closes in progress, in order; opening waits for them. */
@@ -99,6 +114,8 @@ export class SessionHost {
   private failedAt: number | undefined;
   /** The skills agents can use, shared by spawns and agent prompts. */
   readonly skills = new SkillCatalog();
+  /** The Pi packages that contribute profiles, shared like the skills. */
+  readonly packages = new PackageCatalog();
   /** Why agents are unavailable in this session, if they are. */
   unavailable: string | undefined;
 
@@ -115,6 +132,9 @@ export class SessionHost {
   /** Session start: remember the context and resume existing agents. */
   async start(ctx: ExtensionContext): Promise<void> {
     this.epoch++;
+    this.acceptUsage = true;
+    this.usageHeld = false;
+    this.heldUsage.length = 0;
     this.failedAt = undefined;
     this.ctx = ctx;
     this.sessionId = ctx.sessionManager.getSessionId();
@@ -228,6 +248,7 @@ export class SessionHost {
     }
     let harness: AgentHarness | undefined;
     let service: AgentService | undefined;
+    const lifecycle = new AbortController();
     // Reports name agents once the service knows them; the harness reports
     // tasks it recovers as it opens, before.
     let describe: AgentService | undefined;
@@ -251,15 +272,30 @@ export class SessionHost {
         this.report(
           new Error(`${twinExtensions.error}; agents get no extension tools`),
         );
+      const reportHook = (error: Error) => {
+        if (this.epoch === epoch && !lifecycle.signal.aborted)
+          this.report(error);
+      };
       const models = await resolveModels(modelRegistry);
       const extensions = createAgentExtensions({
         ...(limit === undefined ? {} : { maxWorkingAgents: limit }),
-        hooks: beforeRequestHooks(sessionId, this.hooks),
+        hooks: [
+          ...beforeRequestHooks(sessionId, this.hooks),
+          ...toolHooks(sessionId, this.hooks, reportHook, lifecycle.signal),
+        ],
+        inheritExtensionState: inheritAgentState(
+          sessionId,
+          this.hooks,
+          lifecycle.signal,
+        ),
         prompt: { trusted: () => this.trusted, skills: this.skills.get },
         resolveHelper: (request, defaults) => {
           const current = this.ctx;
           if (!current) throw new AgentError("Pi isn't ready for helpers yet");
-          return resolveHelper(request, current, defaults, this.skills.get);
+          return resolveHelper(request, current, defaults, {
+            skills: this.skills.get,
+            packages: this.packages.get,
+          });
         },
       });
       harness = await openAgentHarness({
@@ -269,12 +305,19 @@ export class SessionHost {
         cwd,
         extensions,
         settings: createHarnessSettings(settingsManager),
-        lifecycle: { sessionId, hooks: this.hooks },
+        lifecycle: {
+          sessionId,
+          hooks: this.hooks,
+          report: reportHook,
+          signal: lifecycle.signal,
+        },
         onReport,
         twin: {
           extensions: twinExtensions.value,
           trusted,
           onProblem: (problem) => this.report(new Error(problem)),
+          // The extensions spent it for this session, as if they ran in it.
+          onUsage: (record) => this.appendUsage(record),
         },
       });
       service = await AgentService.start({
@@ -282,7 +325,7 @@ export class SessionHost {
         anchor: harness.anchor,
         extensions,
         parent: this.parent,
-        captureExtensionState: () => {
+        captureExtensionState: (origin) => {
           const current = this.ctx;
           if (
             this.epoch !== epoch ||
@@ -290,7 +333,7 @@ export class SessionHost {
             current.sessionManager.getSessionId() !== sessionId
           )
             throw new AgentError("The spawning session has ended");
-          return captureAgentState(this.hooks, current);
+          return captureAgentState(this.hooks, current, origin.toolCallId);
         },
         onReport: (error) => this.report(error),
       });
@@ -298,19 +341,23 @@ export class SessionHost {
       for (const report of early.splice(0)) this.reportHarness(service, report);
       // A shutdown or session start meanwhile: don't resume work for a
       // session that is gone.
-      if (this.epoch !== epoch)
+      if (this.epoch !== epoch) {
+        lifecycle.abort();
         throw new AgentError("The session ended while agents opened");
+      }
       // Work a previous process left unfinished continues now.
       harness.harness.resume();
       this.service = service;
       this.harness = harness;
       this.lock = lock;
+      this.lifecycle = lifecycle;
       this.persistent = persistent;
       this.unsubscribe = service.subscribe(() => this.emit());
       this.watchFailure(harness);
       this.emit();
       return service;
     } catch (error) {
+      lifecycle.abort();
       for (const report of early.splice(0))
         if (report.kind !== "storage_failed") this.report(report.error);
       try {
@@ -405,6 +452,31 @@ export class SessionHost {
     }
   }
 
+  /** Hold or release forwarded twin usage across a same-file switch. */
+  setUsageHeld(held: boolean): void {
+    this.usageHeld = held;
+    if (!held && this.acceptUsage) this.flushHeldUsage();
+  }
+
+  private flushHeldUsage(): void {
+    for (const record of this.heldUsage.splice(0)) this.appendUsage(record);
+  }
+
+  /** Record usage in Pi's session; never throws into the extension that
+   * recorded it. */
+  private appendUsage(record: UsageRecord): void {
+    if (!this.acceptUsage) return;
+    if (this.usageHeld) {
+      this.heldUsage.push(record);
+      return;
+    }
+    try {
+      this.options.appendUsage?.(record);
+    } catch (error) {
+      this.report(new Error(`Recording usage failed: ${message(error)}`));
+    }
+  }
+
   /** Report a failure; never throws, as it often runs in error handlers. */
   private report(error: unknown): void {
     notify(this.ctx, `pi-agents: ${message(error)}`);
@@ -419,10 +491,36 @@ export class SessionHost {
     for (const listener of this.listeners) listener();
   }
 
-  /** Session shutdown: pause agents and release the storage. A recovery
-   * underway stops instead of reopening. */
-  async stop(): Promise<void> {
+  /**
+   * Session shutdown: fence any opening harness or recovery synchronously,
+   * optionally flush usage of agents that were already open, then pause
+   * agents and release the storage. Agents still opening are left alone so
+   * shutdown never resumes their work on the way out.
+   */
+  async stop(
+    options: {
+      beforeClose?: (usage: readonly AgentModelUsage[]) => void;
+      muteUsage?: boolean;
+    } = {},
+  ): Promise<void> {
     this.epoch++;
+    this.lifecycle?.abort();
+    if (options.muteUsage) {
+      this.acceptUsage = false;
+      this.usageHeld = false;
+      this.heldUsage.length = 0;
+    } else if (this.usageHeld) {
+      this.setUsageHeld(false);
+    }
+    const open = this.service;
+    if (open && options.beforeClose) {
+      try {
+        await open.flushUsage();
+        options.beforeClose(open.modelUsage());
+      } catch (error) {
+        this.report(error);
+      }
+    }
     // Without a recovery or an open underway, the harness leaves at once,
     // so a use right after this call opens a new one.
     if (this.recovering) await this.recovering;
@@ -440,11 +538,14 @@ export class SessionHost {
     const service = this.service;
     const harness = this.harness;
     const lock = this.lock;
+    const lifecycle = this.lifecycle;
     const unsubscribe = this.unsubscribe;
     this.service = undefined;
     this.harness = undefined;
     this.lock = undefined;
+    this.lifecycle = undefined;
     this.unsubscribe = undefined;
+    lifecycle?.abort();
     // A failed harness has nothing left to close, so its close may throw.
     const closeHarness = async () => {
       try {

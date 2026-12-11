@@ -18,7 +18,11 @@ import {
   type TaskId,
 } from "@earendil-works/pi-durable";
 import { CONTEXT, contextFor, conversationId, taskId } from "./context.js";
-import { type CreationDeps, createGraph } from "./creation.js";
+import {
+  type CreationDeps,
+  createGraph,
+  type SpawnOrigin,
+} from "./creation.js";
 import { Delivery } from "./delivery.js";
 import { type AgentExtensions, syncTwinSelections } from "./extensions.js";
 import { describeReport, type HarnessReport } from "./failures.js";
@@ -36,6 +40,7 @@ import { HarnessObserver } from "./observer.js";
 import type { Parent } from "./parent.js";
 import { Projection } from "./projection.js";
 import {
+  agentKey,
   type GraphRecord,
   graphDeliveryId,
   isSpawned,
@@ -48,6 +53,7 @@ import { AgentStore } from "./store.js";
 import {
   AgentError,
   type AgentInfo,
+  type AgentModelUsage,
   type GraphInfo,
   type GraphSpec,
   type MessageInfo,
@@ -360,6 +366,40 @@ export class AgentService {
       .sort((left, right) => left.createdAt - right.createdAt);
   }
 
+  /**
+   * What every agent used by model, agents that agents spawned included:
+   * their committed answers and compactions, without answers that still
+   * stream or usage that tools report.
+   */
+  modelUsage(): AgentModelUsage[] {
+    return Object.entries(this.projection.agents()).flatMap(([id, record]) => {
+      const models = this.projection.modelUsageOf(id);
+      return models
+        ? [{ key: agentKey(id, record), name: record.name, models }]
+        : [];
+    });
+  }
+
+  /**
+   * Bring `modelUsage()` up to date now rather than at the next refresh,
+   * such as before Pi closes the session. After refreshes underway, and
+   * reads only usage, so nothing else happens on the way out.
+   */
+  flushUsage(): Promise<void> {
+    const run = this.refreshChain.then(async () => {
+      if (this.closed) return;
+      await this.projection.reload();
+      // Read every agent's UsageDoc instead of relying on observer.dirtyIds():
+      // the refresh timer may drain dirtyIds() while this flush waits for an
+      // earlier refresh, enqueueing those agents' refresh behind us.
+      await this.projection.refreshModelUsage(
+        Object.keys(this.projection.agents()),
+      );
+    });
+    this.refreshChain = run.catch(() => {});
+    return run;
+  }
+
   /** How many older messages the log dropped. */
   droppedMessages(): number {
     return this.messageLog.dropped();
@@ -496,8 +536,8 @@ export class AgentService {
    * each agent's conversation owned by its node; the nodes then send the
    * tasks.
    */
-  async spawnGraph(spec: GraphSpec): Promise<GraphInfo> {
-    const created = await createGraph(this.creation, spec);
+  async spawnGraph(spec: GraphSpec, origin?: SpawnOrigin): Promise<GraphInfo> {
+    const created = await createGraph(this.creation, spec, origin);
     await this.refresh(created.agents);
     return this.requireGraph(created.id);
   }

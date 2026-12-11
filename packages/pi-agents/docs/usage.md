@@ -74,8 +74,9 @@ you [share with agents](./configuration.md#extension-tools), such as
 Webfox's web search, whatever its tool allowlist says. MCP tools work as in
 Pi: unless a server declares them directly, agents with `codemode` call
 them from scripts, see each server listed with its description, and find
-its tools with `searchTools()` and `describeNamespace()`, and agents without it
-load the ones they need with `tool_search`. Direct shared tools contribute
+its tools with `api()`, and agents without it load the ones they need with
+`tool_search` (tools whose parameter names providers reject are only
+reachable from `codemode` scripts). Direct shared tools contribute
 their prompt snippets and guidelines to agents' system prompts, and deferred
 ones do so once loaded. Agents use the servers in your
 `mcp.json` with your sign-ins; servers that other extensions register stay
@@ -95,8 +96,9 @@ queued messages from you or Pi it `dropped`; and `agent_spawn` returns the `grou
 `agents`, each with `id` and `name`. A refused call rejects with its reason.
 Scripts can also use [`models`](https://pi.dev/docs/latest/codemode#models)
 to list models, run classifiers, and generate images. These calls count
-toward the agent's usage. Agents start agents of their own only when you let
-them [spawn](./graphs.md#agents-that-spawn-agents).
+toward the agent's usage in the panel, but not in Pi's
+[session totals](#usage-and-cost). Agents start agents of their own only
+when you let them [spawn](./graphs.md#agents-that-spawn-agents).
 
 ## Skills
 
@@ -222,6 +224,28 @@ resume a session.
 Switching sessions pauses the original session's agents. Resume that
 session to continue them and receive results; they don't follow you to
 the new session.
+
+## Usage and cost
+
+Pi's footer totals (tokens and cost), `/session`, and its breakdown by
+model count what agents use, including agents that agents spawned and
+their compactions, under the models they requested. An answer counts once
+it finished, so the totals grow while agents work. Each answer counts
+once, also after Pi restarts or crashes. Pi records what agents committed
+when the session closes too, so saved session totals (including print and
+JSON runs with a session file) count it; JSON stdout stops before
+shutdown, `--no-session` keeps no file afterward, and usage that agents
+commit while Pi closes counts when you resume the session.
+
+The panel's usage also includes what agents' tools return with their
+results, such as their scripts' `models.classify()` and
+`models.generateImages()` calls. Pi's totals leave that out: Pi counts the
+usage of its own tools without a model, but an extension can record usage
+in Pi's session only under a provider and a model, and agent storage keeps
+tools' usage by tool alone. Usage that
+[shared extensions](./configuration.md#extension-tools) record with
+`pi.appendUsage()` is the other way round: Pi's totals count it, but the
+panel doesn't know which agent's call it belongs to.
 
 ## Commands
 
