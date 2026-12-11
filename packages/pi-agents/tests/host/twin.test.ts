@@ -743,7 +743,7 @@ export default function (pi) {
               [
                 fauxToolCall("agent_spawn", {
                   agents: [
-                    { name: "escalate", job: "denied", tools: ["grep"] },
+                    { name: "escalate", job: "denied", profile: "grep" },
                   ],
                 }),
               ],
@@ -755,7 +755,7 @@ export default function (pi) {
               [
                 fauxToolCall("agent_spawn", {
                   agents: [
-                    { name: "child", job: "helper-job", tools: ["read"] },
+                    { name: "child", job: "helper-job", profile: "read" },
                   ],
                 }),
               ],

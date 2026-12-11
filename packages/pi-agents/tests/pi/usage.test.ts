@@ -236,6 +236,7 @@ describe("usage", () => {
     );
 
     try {
+      runtime.session.sessionManager.appendCustomEntry("pi-agents-enabled", {});
       await runtime.session.bindExtensions({ mode: "json" });
       // Persist the session file before spawning so agent storage persists.
       runtime.session.sessionManager.appendMessage({
