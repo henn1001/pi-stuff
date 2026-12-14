@@ -53,6 +53,7 @@ import { openStorage, type Storage } from "../host/storage.js";
 import { readWorkingLimit } from "../host/working.js";
 import { captureAgentState, discoverAgentHooks } from "./hooks.js";
 import { notify } from "./notify.js";
+import { buildProfilesPrompt, profileCatalog } from "./prompt.js";
 import { isTrusted, resolveHelper } from "./spawn.js";
 
 function sessionsRoot(): string {
@@ -292,6 +293,16 @@ export class SessionHost {
           trusted: () => this.trusted,
           skills: this.skills.get,
           models,
+          profiles: async (cwd) => {
+            const { profiles } = await profileCatalog(
+              cwd,
+              this.trusted,
+              modelRegistry.getAvailable(),
+              this.skills.get,
+              this.packages.get,
+            );
+            return buildProfilesPrompt(profiles);
+          },
         },
         resolveHelper: (request, defaults) => {
           const current = this.ctx;
