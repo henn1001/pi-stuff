@@ -181,18 +181,16 @@ export async function jsonlStorage(directory: string): Promise<Storage> {
   return openNodeJsonlStorage(directory, BACKGROUND_CONTEXT);
 }
 
-/** Test resolver: inherit the spawner's settings; named profiles exercise spawn and tool restrictions. */
+/** Spawned agents inherit their agent's settings and take only a tool
+ * allowlist and whether they may spawn; the session host resolves
+ * profiles, models, and skills. */
 export const inheritHelper: HelperResolver = async (request, defaults) => ({
   job: request.job,
   cwd: defaults.cwd,
   ...(defaults.model ? { model: defaults.model } : {}),
   ...(defaults.thinking ? { thinking: defaults.thinking } : {}),
-  ...(request.profile === "bash" ||
-  request.profile === "grep" ||
-  request.profile === "read"
-    ? { tools: [request.profile] }
-    : {}),
-  ...(request.profile === "spawner" ? { spawn: true } : {}),
+  ...(request.tools ? { tools: request.tools } : {}),
+  ...(request.spawn ? { spawn: true } : {}),
 });
 
 /**

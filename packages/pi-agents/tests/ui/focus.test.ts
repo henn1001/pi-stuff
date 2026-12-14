@@ -63,15 +63,15 @@ function setup(state: {
 }
 
 describe("focus", () => {
-  test("← opens the overview when the summary shows agents", () => {
+  test("← focuses the panel when it shows agents", () => {
     const { press, focused, browsed } = setup({
       rows: true,
       agents: 2,
       suppressed: false,
     });
     expect(press(LEFT)).toEqual({ consume: true });
-    expect(focused).toEqual([]);
-    expect(browsed).toEqual([undefined]);
+    expect(focused).toEqual([true]);
+    expect(browsed).toEqual([]);
   });
 
   test.each([
@@ -107,16 +107,17 @@ describe("focus", () => {
     const press = (input: string) => {
       if (!ui.press(input)?.consume) editor.handleInput(input);
     };
+    press(LEFT);
     press(data);
     expect(editor.getText()).toBe(text);
-    expect(ui.press(LEFT)).toBeUndefined();
-    expect(ui.focused).toEqual([]);
+    expect(ui.focused).toEqual([true, false]);
     press("\r");
     expect(submitted).toEqual([text]);
   });
 
   test("terminal reports and key releases leave panel focus alone", () => {
     const ui = setup({ rows: true, agents: 2, suppressed: false });
+    ui.press(LEFT);
     for (const data of [
       "\u001b[I",
       "\u001b[O",
@@ -125,7 +126,7 @@ describe("focus", () => {
     ]) {
       expect(ui.press(data)).toBeUndefined();
     }
-    expect(ui.focused).toEqual([]);
+    expect(ui.focused).toEqual([true]);
   });
 
   test("← opens /agents when the panel is empty", () => {
