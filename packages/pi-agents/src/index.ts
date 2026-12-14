@@ -190,18 +190,6 @@ export default function agentExtension(pi: ExtensionAPI): void {
 
   const start = async (ctx: ExtensionContext): Promise<void> => {
     track(ctx);
-    // Agents the previous session paused: tell the user, and Pi, so it
-    // doesn't assume they still work.
-    const sessionFile = ctx.sessionManager.getSessionFile();
-    const paused = sessionFile ? takeNotice(sessionFile) : undefined;
-    if (paused) {
-      notify(ctx, paused, "warning");
-      pi.sendMessage({
-        customType: "pi-agents-paused",
-        content: paused,
-        display: true,
-      });
-    }
     focus.install(ctx);
     panel.update(ctx);
     transcript.start(ctx);
@@ -235,8 +223,20 @@ export default function agentExtension(pi: ExtensionAPI): void {
   };
 
   pi.on("session_start", async (_event, ctx) => {
+    // The warning belongs to the switch, not to a later opt-in.
+    const sessionFile = ctx.sessionManager.getSessionFile();
+    const paused = sessionFile ? takeNotice(sessionFile) : undefined;
+    if (paused) notify(ctx, paused, "warning");
+
     await activation.restore(ctx);
     if (pi.getFlag("agents")) await activation.enable(ctx);
+    if (paused && activation.isEnabled()) {
+      pi.sendMessage({
+        customType: "pi-agents-paused",
+        content: paused,
+        display: true,
+      });
+    }
   });
 
   pi.on("agent_start", (_event, ctx) => {

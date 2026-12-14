@@ -19,6 +19,7 @@ Preserve these invariants when porting upstream commits or modifying code unless
    - Sessions start disabled unless previously activated or started with `--agents`: no `agent_*` tools or `pi-agents` system-prompt section are visible to the model until activated. Tool registration timing is an implementation detail.
    - Activate via `--agents`, `/agents enable`, or by confirming the prompt on `/agents` / `Ctrl+Q`. Confirmation only enables the extension; the next invocation opens the overview.
    - Persist activation for the session via custom entry `pi-agents-enabled` so reloads and resumed sessions restore enabled state automatically.
+   - Show the pause warning when switching away from a session with pending agent work, even if the destination has not opted in. Include the warning in the model's conversation only if the destination starts enabled.
 2. **Unified `/agents` command surface (`src/pi/commands.ts`):**
    - Expose one `/agents` command (`enable`, `attach <name>`, `messages`) instead of separate `/agent` and `/messages` top-level commands.
 3. **Profile-only agent configuration & spawn permission (`src/agents/spawn-input.ts`, `src/pi/spawn.ts`, `src/pi/tools.ts`, `src/pi/prompt.ts`, `src/agents/spawning.ts`):**

@@ -3,15 +3,20 @@ import {
   createAgentSessionFromServices,
   createAgentSessionRuntime,
   createAgentSessionServices,
+  type ExtensionUIContext,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import agentExtension from "../../src/index.js";
+import { leaveNotice, takeNotice } from "../../src/pi/notify.js";
 import { tempDir } from "../agents/helpers.js";
 
 describe("Tool activation", () => {
   test("tools and prompt guidance are opt-in and activation survives reload", async () => {
     const cwd = tempDir();
+    const sessionManager = SessionManager.create(cwd, tempDir());
+    const sessionFile = sessionManager.getSessionFile();
+    if (!sessionFile) throw new Error("Expected a persisted session path");
     const runtime = await createAgentSessionRuntime(
       async ({ cwd, sessionManager, sessionStartEvent }) => {
         const services = await createAgentSessionServices({
@@ -38,15 +43,34 @@ describe("Tool activation", () => {
           diagnostics: services.diagnostics,
         };
       },
-      { cwd, sessionManager: SessionManager.inMemory(cwd) },
+      { cwd, sessionManager },
     );
     try {
       const errors: unknown[] = [];
+      const warnings: string[] = [];
+      const paused = "pi-agents: reviewer is paused with the previous session.";
+      leaveNotice(sessionFile, paused);
       await runtime.session.bindExtensions({
         mode: "json",
+        uiContext: {
+          notify: (message, type) => {
+            if (type === "warning") warnings.push(message);
+          },
+        } as ExtensionUIContext,
         onError: (error) => errors.push(error),
       });
       expect(errors).toEqual([]);
+      expect(warnings).toEqual([paused]);
+      expect(takeNotice(sessionFile)).toBeUndefined();
+      const pauseMessages = () =>
+        runtime.session.sessionManager
+          .getEntries()
+          .filter(
+            (entry) =>
+              entry.type === "custom_message" &&
+              entry.customType === "pi-agents-paused",
+          );
+      expect(pauseMessages()).toHaveLength(0);
       expect(runtime.session.getActiveToolNames()).not.toContain("agent_wait");
       expect(runtime.session.getCallableToolNames()).not.toContain(
         "agent_spawn",
@@ -54,6 +78,8 @@ describe("Tool activation", () => {
       expect(runtime.session.systemPrompt).not.toContain("<agent_profiles>");
       await runtime.session.prompt("/agents enable");
       expect(runtime.session.getActiveToolNames()).toContain("agent_wait");
+      expect(warnings).toEqual([paused]);
+      expect(pauseMessages()).toHaveLength(0);
       const entries = () =>
         runtime.session.sessionManager
           .getEntries()
